@@ -23,24 +23,25 @@ use frame_support::{
 };
 use frame_system::EnsureSigned;
 use gadget_common::client::AccountId;
+use pallet_jobs_rpc_runtime_api::BlockNumberOf;
 use sc_client_api::{FinalityNotification, FinalizeSummary};
 use sc_utils::mpsc::{tracing_unbounded, TracingUnboundedReceiver, TracingUnboundedSender};
 use sp_api::{ApiRef, ProvideRuntimeApi};
-use sp_application_crypto::RuntimePublic;
-use sp_core::{Pair, H256};
+use sp_core::{ByteArray, Pair, H256};
 use sp_runtime::{traits::Block as BlockT, traits::IdentityLookup, BuildStorage, DispatchResult};
 use std::collections::HashMap;
+use std::future::Future;
 use std::time::Duration;
 
 pub type Balance = u128;
 pub type BlockNumber = u64;
 
-use crate::mock::mock_wrapper_client::TestExternalitiesPalletSubmitter;
-use crate::MpEcdsaProtocolConfig;
+use crate::mock::mock_wrapper_client::{MockClient, TestExternalitiesPalletSubmitter};
+use crate::sync::substrate_test_channel::MultiThreadedTestExternalities;
 use gadget_common::debug_logger::DebugLogger;
 use gadget_common::gadget::network::Network;
 use gadget_common::gadget::work_manager::WebbWorkManager;
-use gadget_common::keystore::ECDSAKeyStore;
+use gadget_common::keystore::{ECDSAKeyStore, InMemoryBackend};
 use gadget_common::locks::TokioMutexExt;
 use gadget_common::Error;
 use gadget_core::job_manager::WorkManagerInterface;
@@ -49,16 +50,12 @@ use sp_io::crypto::ecdsa_generate;
 use sp_keystore::{testing::MemoryKeystore, KeystoreExt, KeystorePtr};
 use sp_std::sync::Arc;
 use tangle_primitives::jobs::traits::{JobToFee, MPCHandler};
-use tangle_primitives::roles::traits::RolesHandler;
-use tangle_primitives::roles::{RoleType, ThresholdSignatureRoleType};
-use tangle_primitives::{
-    jobs::{
-        JobSubmission, JobType, JobWithResult, ReportValidatorOffence, RpcResponseJobsData,
-        ValidatorOffenceType,
-    },
-    roles::{RoleTypeMetadata, TssRoleMetadata},
+use tangle_primitives::jobs::{
+    JobId, JobSubmission, JobType, JobWithResult, PhaseResult, ReportValidatorOffence,
+    RpcResponseJobsData, ValidatorOffenceType,
 };
-use test_utils::sync::substrate_test_channel::MultiThreadedTestExternalities;
+use tangle_primitives::roles::traits::RolesHandler;
+use tangle_primitives::roles::RoleType;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 /// Key type for DKG keys
@@ -171,15 +168,12 @@ impl RolesHandler<AccountId> for MockRolesHandler {
         Ok(())
     }
 
-    fn get_validator_metadata(address: AccountId, _job_key: RoleType) -> Option<RoleTypeMetadata> {
-        let mock_err_account = id_to_public(100);
-        if address == mock_err_account {
-            None
+    fn get_validator_role_key(address: AccountId) -> Option<Vec<u8>> {
+        let validators = (0..8).map(id_to_public).collect::<Vec<_>>();
+        if validators.contains(&address) {
+            Some(mock_pub_key().to_raw_vec())
         } else {
-            Some(RoleTypeMetadata::Tss(TssRoleMetadata {
-                role_type: ThresholdSignatureRoleType::TssGG20,
-                authority_key: RuntimePublic::to_raw_vec(&mock_pub_key()),
-            }))
+            None
         }
     }
 }
@@ -231,9 +225,29 @@ construct_runtime!(
 
 sp_api::mock_impl_runtime_apis! {
     impl pallet_jobs_rpc_runtime_api::JobsApi<Block, AccountId> for Runtime {
-        fn query_jobs_by_validator(&self, validator: AccountId) -> Option<Vec<RpcResponseJobsData<AccountId>>> {
+        fn query_jobs_by_validator(&self, validator: AccountId) -> Option<Vec<RpcResponseJobsData<AccountId, BlockNumberOf<Block>>>> {
             TEST_EXTERNALITIES.lock().as_ref().unwrap().execute_with(move || {
                 Jobs::query_jobs_by_validator(validator)
+            })
+        }
+
+        fn query_job_result(
+            &self,
+            role_type: RoleType,
+            job_id: JobId,
+        ) -> Option<PhaseResult<AccountId, BlockNumberOf<Block>>> {
+            TEST_EXTERNALITIES.lock().as_ref().unwrap().execute_with(move || {
+                Jobs::query_job_result(role_type, job_id)
+            })
+        }
+
+        fn query_job_by_id(
+            &self,
+            role_type: RoleType,
+            job_id: JobId,
+        ) -> Option<RpcResponseJobsData<AccountId, BlockNumberOf<Block>>> {
+            TEST_EXTERNALITIES.lock().as_ref().unwrap().execute_with(move || {
+                Jobs::query_job_by_id(role_type, job_id)
             })
         }
     }
@@ -330,8 +344,8 @@ impl Network for MockNetwork {
         &self,
         message: <WebbWorkManager as WorkManagerInterface>::ProtocolMessage,
     ) -> Result<(), Error> {
-        let _check_message_has_ids = message.from_account_id.ok_or(Error::MissingNetworkId)?;
-        if let Some(peer_id) = message.to_account_id {
+        let _check_message_has_ids = message.from_network_id.ok_or(Error::MissingNetworkId)?;
+        if let Some(peer_id) = message.to_network_id {
             let tx = self
                 .peers_tx
                 .get(&peer_id)
@@ -371,9 +385,31 @@ pub fn advance_to_block(block_number: u64) {
     }
 }
 
-// This function basically just builds a genesis storage key/value store according to
-// our desired mockup.
-pub async fn new_test_ext<const N: usize>() -> MultiThreadedTestExternalities {
+pub struct NodeInput {
+    pub mock_clients: Vec<MockClient<Runtime, Block>>,
+    pub mock_networks: Vec<MockNetwork>,
+    pub account_id: AccountId,
+    pub logger: DebugLogger,
+    pub pallet_tx: TestExternalitiesPalletSubmitter,
+    pub keystore: ECDSAKeyStore<InMemoryBackend>,
+    pub node_index: usize,
+}
+
+/// This function basically just builds a genesis storage key/value store according to
+/// our desired mockup.
+/// N: number of nodes
+/// K: Number of networks accessible per node
+/// D: Any data that you want to pass to pass with NodeInput.
+/// F: A repeated function that accepts relevant data, and, is expected to spawn each node
+pub async fn new_test_ext<const N: usize, const K: usize, D, F, J>(
+    user_data: D,
+    f: F,
+) -> MultiThreadedTestExternalities
+where
+    D: Clone + Send + Sync + 'static,
+    F: Fn(D, NodeInput) -> J,
+    J: Future<Output = ()> + Send + 'static,
+{
     let mut t = frame_system::GenesisConfig::<Runtime>::default()
         .build_storage()
         .unwrap();
@@ -386,19 +422,25 @@ pub async fn new_test_ext<const N: usize>() -> MultiThreadedTestExternalities {
         .map(|public| (*public, 100u128))
         .collect::<Vec<_>>();
 
-    let keygen_networks = MockNetwork::setup(&identities);
-    let signing_networks = MockNetwork::setup(&identities);
+    let networks = (0..K)
+        .map(|_| MockNetwork::setup(&identities))
+        .collect::<Vec<_>>();
+
+    // Transpose networks
+    let networks = (0..N)
+        .map(|i| {
+            networks
+                .iter()
+                .map(|network| network[i].clone())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
 
     pallet_balances::GenesisConfig::<Runtime> { balances }
         .assimilate_storage(&mut t)
         .unwrap();
 
     let mut ext = sp_io::TestExternalities::new(t);
-    /*ext.execute_with(|| System::set_block_number(1));
-    ext.execute_with(|| System::on_finalize(1));
-    ext.execute_with(|| Jobs::on_finalize(1));
-    ext.execute_with(|| Balances::on_finalize(1));*/
-
     ext.register_extension(KeystoreExt(Arc::new(MemoryKeystore::new()) as KeystorePtr));
 
     let ext = MultiThreadedTestExternalities::new(ext);
@@ -450,22 +492,17 @@ pub async fn new_test_ext<const N: usize>() -> MultiThreadedTestExternalities {
         }
     });
 
-    for (idx, ((identity_pair, keygen_network), signing_network)) in pairs
-        .into_iter()
-        .zip(keygen_networks)
-        .zip(signing_networks)
-        .enumerate()
-    {
-        let mock_client_keygen =
-            mock_wrapper_client::MockClient::new(Runtime, finality_notification_txs.clone()).await;
-        let mock_client_signing =
-            mock_wrapper_client::MockClient::new(Runtime, finality_notification_txs.clone()).await;
+    for (node_index, (identity_pair, networks)) in pairs.into_iter().zip(networks).enumerate() {
+        let mut mock_clients = Vec::new();
+
+        for _ in 0..K {
+            mock_clients.push(MockClient::new(Runtime, finality_notification_txs.clone()).await);
+        }
 
         let account_id = identity_pair.public();
-        let protocol_config = MpEcdsaProtocolConfig { account_id };
 
         let logger = DebugLogger {
-            peer_id: format!("Peer {idx}"),
+            peer_id: format!("Peer {node_index}"),
         };
 
         let pallet_tx = TestExternalitiesPalletSubmitter {
@@ -473,26 +510,20 @@ pub async fn new_test_ext<const N: usize>() -> MultiThreadedTestExternalities {
             ext: ext.clone(),
         };
 
-        // Both the keygen and signing will share a keystore
-        let ecdsa_keystore = ECDSAKeyStore::in_memory(identity_pair);
-        logger.trace("Starting protocol");
-        let task = async move {
-            if let Err(err) = crate::run::<_, MockBackend, _, _, _, _, _>(
-                protocol_config,
-                mock_client_keygen,
-                mock_client_signing,
-                logger.clone(),
-                ecdsa_keystore,
-                keygen_network,
-                signing_network,
-                pallet_tx,
-            )
-            .await
-            {
-                logger.error(format!("Error running test protocol: {err:?}"));
-            }
+        // Assume all clients/networks share the same keystore for sharing results
+        // between phases
+        let keystore = ECDSAKeyStore::in_memory(identity_pair);
+        let input = NodeInput {
+            mock_clients,
+            mock_networks: networks,
+            account_id,
+            logger,
+            pallet_tx,
+            keystore,
+            node_index,
         };
 
+        let task = f(user_data.clone(), input);
         tokio::task::spawn(task);
     }
 
@@ -505,6 +536,7 @@ fn mock_pub_key() -> ecdsa::Public {
 
 pub mod mock_wrapper_client {
     use crate::mock::RuntimeOrigin;
+    use crate::sync::substrate_test_channel::MultiThreadedTestExternalities;
     use async_trait::async_trait;
     use futures::StreamExt;
     use gadget_common::client::{AccountId, PalletSubmitter};
@@ -522,7 +554,6 @@ pub mod mock_wrapper_client {
     use std::time::Duration;
     use tangle_primitives::jobs::{JobId, JobResult};
     use tangle_primitives::roles::RoleType;
-    use test_utils::sync::substrate_test_channel::MultiThreadedTestExternalities;
 
     #[derive(Clone)]
     pub struct MockClient<R, B: Block> {

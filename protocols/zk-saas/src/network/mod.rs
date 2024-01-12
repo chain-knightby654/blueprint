@@ -3,6 +3,7 @@ use bytes::Bytes;
 use futures_util::sink::SinkExt;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::StreamExt;
+use gadget_common::client::AccountId;
 use gadget_core::job_manager::WorkManagerInterface;
 use mpc_net::multi::WrappedStream;
 use mpc_net::prod::{CertToDer, RustlsCertificate};
@@ -10,8 +11,10 @@ use mpc_net::MpcNetError;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -21,7 +24,7 @@ use tokio_rustls::rustls::{RootCertStore, ServerConfig};
 use tokio_rustls::{rustls, TlsAcceptor, TlsStream};
 
 /// Type should correspond to the on-chain identifier of the registrant
-pub type RegistantId = UserID;
+pub type RegistantId = AccountId;
 
 #[derive(Clone)]
 pub enum ZkNetworkService {
@@ -32,10 +35,12 @@ pub enum ZkNetworkService {
         to_outbound_txs: Arc<RwLock<HashMap<RegistantId, UnboundedSender<RegistryPacket>>>>,
         inbound_messages: Arc<Mutex<UnboundedReceiver<RegistryPacket>>>,
         identity: RustlsCertificate,
+        registry_id: RegistantId,
     },
     Client {
         king_registry_addr: SocketAddr,
-        registrant_id: RegistantId,
+        king_registry_id: Option<RegistantId>,
+        registry_id: RegistantId,
         cert_der: Vec<u8>,
         local_to_outbound_tx: UnboundedSender<RegistryPacket>,
         inbound_messages: Arc<Mutex<UnboundedReceiver<RegistryPacket>>>,
@@ -49,7 +54,7 @@ pub struct Registrant {
 }
 
 use crate::Error;
-use gadget_common::gadget::message::{GadgetProtocolMessage, UserID};
+use gadget_common::gadget::message::GadgetProtocolMessage;
 use gadget_common::gadget::network::Network;
 use gadget_common::gadget::work_manager::WebbWorkManager;
 
@@ -70,8 +75,32 @@ pub fn create_server_tls_acceptor<T: CertToDer>(
     Ok(TlsAcceptor::from(Arc::new(server_config)))
 }
 
+async fn retry_connect(addr: SocketAddr, timeout: Duration) -> Result<TcpStream, Error> {
+    let conn_subroutine = async move {
+        loop {
+            match TcpStream::connect(addr).await {
+                Ok(stream) => return Ok(stream),
+                Err(err) => {
+                    if err.kind() == ErrorKind::ConnectionRefused {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        }
+    };
+
+    tokio::time::timeout(timeout, conn_subroutine)
+        .await
+        .map_err(|err| Error::RegistryCreateError {
+            err: err.to_string(),
+        })?
+}
+
+const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl ZkNetworkService {
     pub async fn new_king<T: std::net::ToSocketAddrs>(
+        registry_id: RegistantId,
         bind_addr: T,
         identity: RustlsCertificate,
     ) -> Result<Self, Error> {
@@ -87,6 +116,7 @@ impl ZkNetworkService {
         Ok(ZkNetworkService::King {
             listener: Arc::new(Mutex::new(Some(listener))),
             to_outbound_txs: Arc::new(RwLock::new(HashMap::new())),
+            registry_id,
             registrants,
             to_gadget,
             identity,
@@ -103,11 +133,7 @@ impl ZkNetworkService {
         let king_registry_addr = to_addr(king_registry_addr)?;
         let cert_der = client_identity.cert.0.clone();
 
-        let connection = TcpStream::connect(king_registry_addr)
-            .await
-            .map_err(|err| Error::RegistryCreateError {
-                err: err.to_string(),
-            })?;
+        let connection = retry_connect(king_registry_addr, DEFAULT_CONNECTION_TIMEOUT).await?;
 
         log::info!(
             "Party {registrant_id} connected to king registry at {}",
@@ -137,10 +163,11 @@ impl ZkNetworkService {
 
         handle_single_connection(connection, local_to_outbound_rx, to_gadget);
 
-        let this = ZkNetworkService::Client {
+        let mut this = ZkNetworkService::Client {
             king_registry_addr,
             local_to_outbound_tx,
-            registrant_id,
+            king_registry_id: None,
+            registry_id: registrant_id,
             cert_der,
             inbound_messages: Arc::new(Mutex::new(from_registry)),
         };
@@ -150,17 +177,18 @@ impl ZkNetworkService {
         Ok(this)
     }
 
-    async fn client_register(&self) -> Result<(), Error> {
+    async fn client_register(&mut self) -> Result<(), Error> {
         match self {
             Self::King { .. } => Err(Error::RegistryCreateError {
                 err: "Cannot register as king".to_string(),
             }),
             Self::Client {
                 king_registry_addr: _,
-                registrant_id,
+                registry_id: registrant_id,
                 local_to_outbound_tx,
                 inbound_messages,
                 cert_der,
+                king_registry_id,
                 ..
             } => {
                 local_to_outbound_tx
@@ -178,18 +206,49 @@ impl ZkNetworkService {
                     },
                 )?;
 
-                if !matches!(
-                    &response,
-                    &RegistryPacket::RegisterResponse { success: true, .. }
-                ) {
-                    return Err(Error::RegistryCreateError {
-                        err: "Unexpected response".to_string(),
-                    });
+                match response {
+                    RegistryPacket::RegisterResponse {
+                        id: _,
+                        success,
+                        king_registry_id: king_id,
+                    } => {
+                        if !success {
+                            return Err(Error::RegistryCreateError {
+                                err: "Registration failed".to_string(),
+                            });
+                        }
+
+                        *king_registry_id = Some(king_id);
+                    }
+                    _ => {
+                        return Err(Error::RegistryCreateError {
+                            err: "Unexpected response".to_string(),
+                        });
+                    }
                 }
 
                 Ok(())
             }
         }
+    }
+
+    pub fn my_id(&self) -> RegistantId {
+        match self {
+            Self::King { registry_id, .. } | Self::Client { registry_id, .. } => *registry_id,
+        }
+    }
+
+    pub fn king_id(&self) -> Option<RegistantId> {
+        match self {
+            Self::King { registry_id, .. } => Some(*registry_id),
+            Self::Client {
+                king_registry_id, ..
+            } => *king_registry_id,
+        }
+    }
+
+    pub fn is_king(&self) -> bool {
+        matches! {self, Self::King { .. }}
     }
 }
 
@@ -244,10 +303,19 @@ fn handle_single_connection(
 
 #[derive(Serialize, Deserialize)]
 pub enum RegistryPacket {
-    Register { id: RegistantId, cert_der: Vec<u8> },
-    RegisterResponse { id: RegistantId, success: bool },
+    Register {
+        id: RegistantId,
+        cert_der: Vec<u8>,
+    },
+    RegisterResponse {
+        id: RegistantId,
+        success: bool,
+        king_registry_id: RegistantId,
+    },
     // A message for the substrate gadget
-    SubstrateGadgetMessage { payload: GadgetProtocolMessage },
+    SubstrateGadgetMessage {
+        payload: GadgetProtocolMessage,
+    },
 }
 
 fn handle_stream_as_king(
@@ -257,6 +325,7 @@ fn handle_stream_as_king(
     registrants: Arc<Mutex<HashMap<RegistantId, Registrant>>>,
     to_outbound_txs: Arc<RwLock<HashMap<RegistantId, UnboundedSender<RegistryPacket>>>>,
     to_gadget: UnboundedSender<RegistryPacket>,
+    king_registry_id: RegistantId,
 ) {
     tokio::task::spawn(async move {
         let stream = match tls_acceptor.accept(stream).await {
@@ -294,9 +363,11 @@ fn handle_stream_as_king(
                         peer_id = Some(id);
                         let mut registrants = registrants.lock().await;
                         registrants.insert(id, Registrant { id, cert_der });
-                        if let Err(err) = to_outbound_tx
-                            .send(RegistryPacket::RegisterResponse { id, success: true })
-                        {
+                        if let Err(err) = to_outbound_tx.send(RegistryPacket::RegisterResponse {
+                            id,
+                            success: true,
+                            king_registry_id,
+                        }) {
                             log::error!("[Registry] Failed to send registration response: {err:?}");
                         }
                     }
@@ -397,13 +468,20 @@ impl Network for ZkNetworkService {
         &self,
         message: <WebbWorkManager as WorkManagerInterface>::ProtocolMessage,
     ) -> Result<(), Error> {
-        if let Some(to) = message.to {
+        if message.from_network_id.is_none() {
+            return Err(Error::RegistrySendError {
+                err: "No from_network_id in message".to_string(),
+            });
+        }
+
+        if let Some(to) = message.to_network_id {
             match self {
                 Self::Client {
                     local_to_outbound_tx,
+                    king_registry_id,
                     ..
                 } => {
-                    if to != 0 {
+                    if to != king_registry_id.expect("Should exist") {
                         return Err(Error::RegistrySendError {
                             err: "Cannot send message to non-king as client".to_string(),
                         });
@@ -461,6 +539,7 @@ impl Network for ZkNetworkService {
                 to_gadget,
                 identity,
                 to_outbound_txs,
+                registry_id,
                 ..
             } => {
                 let listener = listener.lock().await.take().expect("Should exist");
@@ -479,6 +558,7 @@ impl Network for ZkNetworkService {
                         registrants.clone(),
                         to_outbound_txs.clone(),
                         to_gadget.clone(),
+                        *registry_id,
                     );
                 }
 
