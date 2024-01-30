@@ -35,9 +35,9 @@ pub struct DfnsCGGMP21SigningProtocol<B: Block, BE, KBE: KeystoreBackend, C, N> 
 
 pub async fn create_protocol<B, BE, KBE, C, N>(
     account_id: AccountId,
-    logger: DebugLogger,
     client: JobsClient<B, BE, C>,
     network: N,
+    logger: DebugLogger,
     key_store: ECDSAKeyStore<KBE>,
 ) -> DfnsCGGMP21SigningProtocol<B, BE, KBE, C, N>
 where
@@ -68,9 +68,13 @@ impl<
 where
     <C as ProvideRuntimeApi<B>>::Api: JobsApi<B, AccountId>,
 {
+    fn name(&self) -> String {
+        "dfns-cggmp21-signing".to_string()
+    }
+
     async fn create_next_job(
         &self,
-        job: JobInitMetadata,
+        job: JobInitMetadata<B>,
     ) -> Result<<Self as AsyncProtocol>::AdditionalParams, gadget_common::Error> {
         let job_id = job.job_id;
 
@@ -99,7 +103,7 @@ where
 
         let key = self
             .key_store
-            .get(&previous_job_id)
+            .get_job_result(previous_job_id)
             .await
             .map_err(|err| gadget_common::Error::ClientError {
                 err: err.to_string(),
@@ -160,12 +164,15 @@ where
         &self.account_id
     }
 
-    fn role_type(&self) -> RoleType {
-        RoleType::Tss(ThresholdSignatureRoleType::DfnsCGGMP21Secp256k1)
+    fn role_filter(&self, role: RoleType) -> bool {
+        matches!(
+            role,
+            RoleType::Tss(ThresholdSignatureRoleType::DfnsCGGMP21Secp256k1)
+        )
     }
 
-    fn is_phase_one(&self) -> bool {
-        false
+    fn phase_filter(&self, job: JobType<AccountId>) -> bool {
+        matches!(job, JobType::DKGTSSPhaseTwo(_))
     }
 
     fn client(&self) -> &JobsClient<B, BE, C> {
@@ -267,6 +274,7 @@ where
                     network.clone(),
                 );
 
+                let mut tracer = dfns_cggmp21::progress::PerfProfiler::new();
                 let delivery = (signing_rx_async_proto, signing_tx_to_outbound);
                 let party = dfns_cggmp21::round_based::MpcParty::connected(delivery);
                 let data_hash = keccak_256(&input_data_to_sign);
@@ -274,12 +282,17 @@ where
                     dfns_cggmp21::generic_ec::Scalar::from_be_bytes_mod_order(data_hash),
                 );
                 let signature = dfns_cggmp21::signing(eid, i, &signers, &key)
+                    .set_progress_tracer(&mut tracer)
                     .sign(&mut rng, party, data_to_sign)
                     .await
                     .map_err(|err| JobError {
                         reason: format!("Signing protocol error: {err:?}"),
                     })?;
 
+                let perf_report = tracer.get_report().map_err(|err| JobError {
+                    reason: format!("Signing protocol error: {err:?}"),
+                })?;
+                logger.debug(format!("Signing protocol report: {perf_report}"));
                 // Normalize the signature
                 let signature = signature.normalize_s();
                 logger.debug("Finished AsyncProtocol - Signing");
