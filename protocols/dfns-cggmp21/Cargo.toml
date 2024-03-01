@@ -11,13 +11,16 @@ protocol-macros = { workspace = true }
 async-trait = { workspace = true }
 log = { workspace = true }
 dfns-cggmp21 = { workspace = true, features = ["all-curves"] }
+round-based-21 = { workspace = true }
 curv = { workspace = true }
 futures = { workspace = true }
 itertools = { workspace = true }
 bincode2 = { workspace = true }
+digest = { workspace = true }
 
 pallet-jobs-rpc-runtime-api = { workspace = true, features = ["std"] }
 pallet-jobs = { workspace = true, features = ["std"] }
+pallet-dkg = { workspace = true, features = ["std"] }
 tangle-primitives = { workspace = true, features = ["std"] }
 
 sp-core = { workspace = true, features = ["std"] }
@@ -37,3 +40,4 @@ rand_chacha = { workspace = true }
 hex = { workspace = true }
 test-utils = { workspace = true }
 parking_lot = { workspace = true }
+sha2 = { workspace = true }
