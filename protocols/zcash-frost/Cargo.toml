@@ -17,9 +17,9 @@ itertools = { workspace = true }
 bincode2 = { workspace = true }
 round-based-21 = { workspace = true, features = ["derive"]}
 digest = { workspace = true }
-sha2 = "0.10"
-rand_core = "0.6"
-rand_chacha = { version = "0.3", default-features = false }
+sha2 = { workspace = true }
+rand_core = { workspace = true }
+rand_chacha = { workspace = true }
 dfns-cggmp21 = { workspace = true }
 
 udigest = { workspace = true }
@@ -38,7 +38,7 @@ sp-api = { workspace = true, features = ["std"] }
 frame-support = { workspace = true  }
 parity-scale-codec = { workspace = true }
 
-serde = { version = "1.0.193", features = ["derive"] }
+serde = { workspace = true }
 rand = { workspace = true }
 hex = { workspace = true }
 parking_lot = { workspace = true }
