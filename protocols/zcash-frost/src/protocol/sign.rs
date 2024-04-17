@@ -14,6 +14,7 @@ use gadget_common::gadget::JobInitMetadata;
 use gadget_common::keystore::KeystoreBackend;
 use gadget_common::prelude::*;
 use gadget_common::tangle_runtime::*;
+use gadget_common::tracer::PerfProfiler;
 use gadget_core::job::{BuiltExecutableJobWrapper, JobBuilder, JobError};
 use gadget_core::job_manager::{ProtocolWorkManager, WorkManagerInterface};
 use rand::SeedableRng;
@@ -188,7 +189,7 @@ pub async fn generate_protocol_from<C: ClientWithApi, N: Network, KBE: KeystoreB
                 i,
             );
 
-            let mut tracer = dfns_cggmp21::progress::PerfProfiler::new();
+            let mut tracer = PerfProfiler::new();
             let delivery = (signing_rx_async_proto, signing_tx_to_outbound);
             let party = MpcParty::connected(delivery);
             let signature = match role {

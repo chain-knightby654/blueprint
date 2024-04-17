@@ -14,6 +14,7 @@ use gadget_common::gadget::JobInitMetadata;
 use gadget_common::keystore::{ECDSAKeyStore, KeystoreBackend};
 use gadget_common::prelude::*;
 use gadget_common::tangle_runtime::*;
+use gadget_common::tracer::PerfProfiler;
 use gadget_common::{channels, utils};
 use gadget_core::job::{BuiltExecutableJobWrapper, JobBuilder, JobError};
 use gadget_core::job_manager::{ProtocolWorkManager, WorkManagerInterface};
@@ -164,7 +165,7 @@ pub async fn generate_protocol_from<C: ClientWithApi, N: Network, KBE: KeystoreB
                 logger.clone(),
                 i,
             );
-            let mut tracer = dfns_cggmp21::progress::PerfProfiler::new();
+            let mut tracer = PerfProfiler::new();
             let delivery = (keygen_rx_async_proto, keygen_tx_to_outbound);
             let party = round_based_21::MpcParty::connected(delivery);
             let frost_key_share_package = match role {

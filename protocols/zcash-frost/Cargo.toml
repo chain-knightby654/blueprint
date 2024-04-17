@@ -19,7 +19,6 @@ digest = { workspace = true }
 sha2 = { workspace = true }
 rand_core = { workspace = true }
 rand_chacha = { workspace = true }
-dfns-cggmp21 = { workspace = true }
 
 udigest = { workspace = true }
 frost-core = { workspace = true, features = ["cheater-detection"] }
