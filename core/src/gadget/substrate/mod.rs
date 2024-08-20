@@ -1,11 +1,11 @@
-use std::error::Error;
-use std::fmt::{Debug, Display, Formatter};
+use core::error::Error;
+use core::fmt::{Debug, Display, Formatter};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct SubstrateGadgetError {}
 
 impl Display for SubstrateGadgetError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         Debug::fmt(self, f)
     }
 }
